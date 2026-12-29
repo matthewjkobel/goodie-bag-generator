@@ -10,8 +10,17 @@
 // api/enrich.js keeps only the first search hit, and api/product.js needs the
 // ASIN up front. This returns every candidate with its listing photos.
 //
-// Not used by the Goodie Bag Generator itself. No price (it changes, and
-// matching does not need it).
+// Not used by the Goodie Bag Generator itself.
+//
+// Each match also carries Amazon's price and stock status for its main offer:
+//   price, priceDisplay   the featured offer's price (null when there is none)
+//   availability          IN_STOCK, IN_STOCK_SCARCE, OUT_OF_STOCK, LEADTIME,
+//                         PREORDER, AVAILABLE_DATE, UNAVAILABLE or UNKNOWN as
+//                         Amazon reports it, or NO_OFFER when Amazon returned
+//                         no offer at all
+//   inStock               true only for IN_STOCK and IN_STOCK_SCARCE
+// Both can be up to a day old (see the cache below), so check the page before
+// relying on them.
 //
 // Limits (the endpoint is open, like /api/product, so keep it cheap to serve):
 //   - One live Amazon call per request, then the same 1.1s pause the other
@@ -47,6 +56,8 @@ const ITEM_RESOURCES = [
   "images.primary.large",
   "images.variants.large",
   "parentASIN",
+  "offersV2.listings.price",
+  "offersV2.listings.availability",
 ];
 
 // ── In-memory token cache (module scope), same pattern as api/enrich.js ──────
@@ -70,6 +81,20 @@ async function getToken() {
   return tokenCache.value;
 }
 
+// Price and stock of the first (featured) offer. No offer means it cannot be
+// bought from the listing right now.
+function offer(hit) {
+  const listing = hit.offersV2?.listings?.[0];
+  const availability = listing ? (listing.availability?.type || "UNKNOWN") : "NO_OFFER";
+  return {
+    price: listing?.price?.money?.amount ?? null,
+    priceDisplay: listing?.price?.money?.displayAmount ?? null,
+    availability,
+    availabilityMessage: listing?.availability?.message || null,
+    inStock: availability === "IN_STOCK" || availability === "IN_STOCK_SCARCE",
+  };
+}
+
 function shape(hit) {
   const info = hit.itemInfo || {};
   const photos = [hit.images?.primary, ...(hit.images?.variants || [])]
@@ -84,6 +109,7 @@ function shape(hit) {
     productInfo: info.productInfo || null,          // passed through as returned
     variationAttributes: hit.variationAttributes || [],   // e.g. color_name: Navy
     photos: [...new Set(photos)],                   // main photo first
+    ...offer(hit),
   };
 }
 
@@ -117,7 +143,7 @@ function plan(query) {
     if (!VALID_ASIN.test(asin)) return { error: "variations must be one ASIN: 10 characters, A-Z and 0-9" };
     return {
       operation: "getVariations",
-      key: `gbg:variations:${asin}:${page}`,
+      key: `gbg:variations2:${asin}:${page}`,
       body: {
         asin,
         variationCount: PAGE_SIZE,
@@ -135,7 +161,7 @@ function plan(query) {
   if (q.length > MAX_TEXT || brand.length > MAX_TEXT) return { error: `q and brand can be at most ${MAX_TEXT} characters` };
   return {
     operation: "searchItems",
-    key: `gbg:find:${JSON.stringify([q.toLowerCase(), brand.toLowerCase(), page])}`,
+    key: `gbg:find2:${JSON.stringify([q.toLowerCase(), brand.toLowerCase(), page])}`,
     body: {
       ...(q && { keywords: q }),
       ...(brand && { brand }),
